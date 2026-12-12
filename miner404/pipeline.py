@@ -97,20 +97,22 @@ LOW_ROUND_COST = {("gpt-6.2-sol", "max"): (14600, 9125)}  # reasoning and other 
 # Round-12 astra patch: below the full limit, at round 12 (step index 11, the plan's first patch round), once the
 # plan's own call for that round is admitted, ONE gpt-6.2-astra high SEARCH/REPLACE patch of the same parent goes
 # out in its place: the same request (instructions, images, module, focus, gate notes, nudge) with the model
-# swapped, effort P12_EFFORT and output cap P12_MAX_OUTPUT, when the exact-cost admission holds (p12_swap); else
-# the round runs as planned. Its module gets the mechanical fixes (codefix.fix_module, as every module) before
+# swapped and effort P12_EFFORT, when the exact-cost admission holds at its output cap P12_MAX_OUTPUT (p12_swap); its
+# output cap is then lowered, if needed, until the patch and its gate asks also fit at p12_cost (p12_cap); else the
+# round runs as planned. Its module gets the mechanical fixes (codefix.fix_module, as every module) before
 # its first render; it is gated as usual, the gate asks capped at P12_ASK_MAX_OUTPUT; then no round runs after
 # it (no round 13+, no tail); the end steps run as before. A capped or invalid astra reply (no module to gate)
 # stops nothing: the plan goes on from round 13 (advance). Only the astra patch and its gate asks are priced by
-# p12_cost; every other call as before. The planner never sees it, so every request before it is the plan's
-# own, byte for byte.
+# p12_estimate and p12_cost; every other call as before. The planner never sees it, so every request before it is
+# the plan's own, byte for byte.
 ASTRA62 = "gpt-6.2-astra"
 P12_EFFORT = "high"
 P12_STEP = 11  # round 12 (step index)
-P12_MAX_OUTPUT = 6000  # output cap of the astra patch (its SEARCH/REPLACE reply)
+P12_MAX_OUTPUT = 6000  # output cap of the astra patch (its SEARCH/REPLACE reply), lowered by p12_cap when the budget needs it
+P12_MIN_OUTPUT = 2000  # the lowest output cap the astra patch goes out with; below it the round runs as planned
 P12_ASK_MAX_OUTPUT = 1500  # output cap of each gate ask that judges the astra module (the patch rounds' gate ask cap)
 P12_ROOM = 5000  # credits the exact-cost admission keeps below the limit (instead of SAFETY and HARD_ROOM)
-P12_CHARS_PER_TOKEN = 2.5  # p12_cost's input: the larger of int(chars / 2.5) + 1,500 per image and worst()'s estimate
+P12_CHARS_PER_TOKEN = 2.5  # p12_estimate's input: int(chars / 2.5) + 1,500 per image; p12_cost: the larger of it and worst()'s
 P12_TOKENS_PER_IMAGE = 1500  # below the full limit; meant to stay above the real input of these requests
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -1803,29 +1805,55 @@ class Pipeline:
     def p12_swap(self, call: Call, request_id: int, parent: Candidate, focus: str, extra: str, views: int,
                  full: tuple[float, ...]) -> Call:
         """Below the full limit, at round 12 once the round's own planned `call` is admitted: the astra patch of
-        `parent` - this round's own request with model gpt-6.2-astra (P12_EFFORT) and output cap P12_MAX_OUTPUT - in its
-        place when the exact-cost admission holds (p12_fits): the credits spent and held, the full-cap costs `full` of the
-        calls this round admitted before it, the astra patch at its full output cap and the `views` asks of its gate at
-        P12_ASK_MAX_OUTPUT (each priced by p12_cost on the request's own text and images) fit within the limit less
-        P12_ROOM, with the calls within the call limit. The patch and its asks are then held at the same p12_cost on that
-        line (run_stage, judge_pick: p12_reserve). Otherwise `call`, unchanged."""
+        `parent` - this round's own request with model gpt-6.2-astra (P12_EFFORT) - in its place when the exact-cost
+        admission holds (p12_fits): the credits spent and held, the full-cap costs `full` of the calls this round admitted
+        before it, the astra patch at P12_MAX_OUTPUT and the `views` asks of its gate at P12_ASK_MAX_OUTPUT (each priced by
+        p12_estimate on the request's own text and images) fit within the limit less P12_ROOM, with the calls within the
+        call limit. Its output cap is then p12_cap's: the largest, at most P12_MAX_OUTPUT, at which the same calls priced by
+        p12_cost fit that line too, so the patch and its asks are held at p12_cost on that line (run_stage, judge_pick:
+        p12_reserve). Otherwise, or with a cap below P12_MIN_OUTPUT, `call`, unchanged."""
         astra = self.rewrite_call(request_id, ASTRA62, P12_EFFORT, parent, focus, extra, True)
         astra.max_output_tokens = P12_MAX_OUTPUT
         astra.reserve_output, astra.p12 = P12_MAX_OUTPUT, True
-        asks = [self.p12_cost(self.ask_call(0, b"", b"", angle, P12_ASK_MAX_OUTPUT))
+        asks = [self.ask_call(0, b"", b"", angle, P12_ASK_MAX_OUTPUT)
                 for angle in GATE_ANGLES[:views]]  # the gate asks judge_pick sends for the astra module
-        return astra if self.p12_fits([*full, self.p12_cost(astra), *asks]) else call
+        if not self.p12_fits([*full, self.p12_estimate(astra), *map(self.p12_estimate, asks)]):
+            return call
+        held = [*full, *map(self.p12_cost, asks)]
+        cap = self.p12_cap(astra, held)
+        if cap < P12_MIN_OUTPUT:
+            return call
+        astra.max_output_tokens = astra.reserve_output = cap
+        return astra if self.p12_fits([*held, self.p12_cost(astra)]) else call
 
-    def p12_cost(self, call: Call) -> float:
-        """The one price for the astra patch and its gate asks (p12_swap, run_stage, judge_pick): pricing.json credits
-        (budget.call_credits, long-context rates included) at the call's full output cap, for the larger of two inputs:
-        int(text chars / P12_CHARS_PER_TOKEN) + P12_TOKENS_PER_IMAGE per image (the patch-round estimate), and the input
-        worst() holds for every other call (chars / 3 + 3,000 per image). So these calls are never held or admitted
-        below what the full-cap check would hold for them."""
+    def p12_cap(self, call: Call, others: Sequence[float]) -> int:
+        """The largest output cap, at most P12_MAX_OUTPUT, at which p12_cost(call) fits within the limit less P12_ROOM next
+        to the credits spent and held and `others`. Each output token taken off the cap takes at least the model's lower
+        output price off p12_cost."""
+        call.max_output_tokens = P12_MAX_OUTPUT
+        cost = self.p12_cost(call) + sum(others)
+        with self.budget._lock:
+            over = self.budget.credits + self.budget._reserved_credits + cost - (CREDIT_LIMIT - P12_ROOM)
+        if over <= 0:
+            return P12_MAX_OUTPUT
+        weights = PRICING["models"][call.model]
+        return P12_MAX_OUTPUT - math.ceil(over / min(weights["output_credits_per_token"],
+                                                     weights["long_output_credits_per_token"]))
+
+    def p12_estimate(self, call: Call) -> float:
+        """The astra patch's and its gate asks' admission price (p12_swap): pricing.json credits (budget.call_credits,
+        long-context rates included) at the call's output cap for an input of int(text chars / P12_CHARS_PER_TOKEN) +
+        P12_TOKENS_PER_IMAGE per image, the patch-round estimate."""
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
         images = sum(1 for c in call.content if c["type"] == "input_image")
-        return max(call_credits(call.model, int(text_chars / P12_CHARS_PER_TOKEN) + images * P12_TOKENS_PER_IMAGE,
-                                call.max_output_tokens), self.worst(call, call.max_output_tokens))
+        return call_credits(call.model, int(text_chars / P12_CHARS_PER_TOKEN) + images * P12_TOKENS_PER_IMAGE,
+                            call.max_output_tokens)
+
+    def p12_cost(self, call: Call) -> float:
+        """The one price the astra patch and its gate asks are held at (p12_swap, run_stage, judge_pick): the larger of
+        p12_estimate and worst()'s at the call's output cap (chars / 3 + 3,000 per image, the input held for every other
+        call). So these calls are never held below what the full-cap check would hold for them."""
+        return max(self.p12_estimate(call), self.worst(call, call.max_output_tokens))
 
     def p12_fits(self, estimates: Sequence[float]) -> bool:
         """The exact-cost line: whether calls costing `estimates` (each at its full output cap) fit next to the
